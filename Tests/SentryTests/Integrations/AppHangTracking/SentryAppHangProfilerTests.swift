@@ -278,7 +278,8 @@ final class SentryAppHangProfilerTests: XCTestCase {
         }
 
         // -- Act --
-        profiler.observe(episode(.ongoing, sampling: true, reporting: true))
+        let ongoing = episode(.ongoing, sampling: true, reporting: true)
+        profiler.observe(ongoing)
         let initialWrites = writer.dispatchAsyncInvocations.invocations
         for second in 1...3 {
             fixture.date.advance(by: 1)
@@ -292,10 +293,10 @@ final class SentryAppHangProfilerTests: XCTestCase {
         XCTAssertFalse(initialWrites.isEmpty)
         XCTAssertEqual(writer.dispatchAsyncCalled, initialWrites.count)
         initialWrites.forEach { $0() }
-        XCTAssertEqual(try storedSampleCount(files), 1)
+        XCTAssertEqual(try storedSampleCount(files, episodeID: ongoing.id), 1)
         XCTAssertEqual(writer.dispatchAsyncCalled, initialWrites.count + 1)
         writer.invokeLastDispatchAsync()
-        XCTAssertEqual(try storedSampleCount(files), 3)
+        XCTAssertEqual(try storedSampleCount(files, episodeID: ongoing.id), 3)
         let record = try PropertyListDecoder().decode(SentryAppHangRecord.self, from: files.readData(fromPath: store.recordPath))
         XCTAssertEqual(record.state, .unresolved)
         XCTAssertEqual(record.duration, 4)
@@ -312,18 +313,19 @@ final class SentryAppHangProfilerTests: XCTestCase {
             .init(release: nil, environment: nil, dist: nil, scope: nil, crashHandlerEnabled: true)
         }
         let profiler = SentryAppHangProfiler(interval: 0.25, maxDuration: 10, dependencies: fixture, queue: fixture.queue, persistence: persistence) { _, _ in }
-        profiler.observe(episode(.ongoing, sampling: true, reporting: true))
+        let ongoing = episode(.ongoing, sampling: true, reporting: true)
+        profiler.observe(ongoing)
 
         // -- Act and assert --
-        XCTAssertEqual(try storedSampleCount(files), 1)
+        XCTAssertEqual(try storedSampleCount(files, episodeID: ongoing.id), 1)
         for tick in 1...3 {
             fixture.date.setSystemUptime(Double(tick) * 0.25)
             fixture.queue.invokeLastDispatchAfterWorkItem()
         }
-        XCTAssertEqual(try storedSampleCount(files), 1)
+        XCTAssertEqual(try storedSampleCount(files, episodeID: ongoing.id), 1)
         fixture.date.setSystemUptime(1)
         fixture.queue.invokeLastDispatchAfterWorkItem()
-        XCTAssertEqual(try storedSampleCount(files), 5)
+        XCTAssertEqual(try storedSampleCount(files, episodeID: ongoing.id), 5)
     }
 
     func testObserve_whenCheckpointWriteFails_shouldRetryAtDeadlineWithoutNewSamples() throws {
@@ -337,8 +339,9 @@ final class SentryAppHangProfilerTests: XCTestCase {
             .init(release: nil, environment: nil, dist: nil, scope: nil, crashHandlerEnabled: true)
         }
         let profiler = SentryAppHangProfiler(interval: 0.25, maxDuration: 2, dependencies: fixture, queue: fixture.queue, persistence: persistence) { _, _ in }
-        profiler.observe(episode(.ongoing, sampling: true, reporting: true))
-        let path = files.getSentryPathAsURL().appendingPathComponent("app-hang-v3.flamegraph").path
+        let ongoing = episode(.ongoing, sampling: true, reporting: true)
+        profiler.observe(ongoing)
+        let path = diagnosticPath(files, episodeID: ongoing.id)
         files.removeFile(atPath: path)
         try SentryFileManager.createDirectory(atPath: path)
         writer.dispatchAsyncExecutesBlock = false
@@ -355,7 +358,7 @@ final class SentryAppHangProfilerTests: XCTestCase {
         // -- Assert --
         XCTAssertEqual(writer.dispatchAsyncCalled, beforeFailure + 1)
         writer.invokeLastDispatchAsync()
-        XCTAssertEqual(try storedSampleCount(files), 2)
+        XCTAssertEqual(try storedSampleCount(files, episodeID: ongoing.id), 2)
         XCTAssertEqual(fixture.inspector.captures, 2)
     }
 
@@ -371,7 +374,8 @@ final class SentryAppHangProfilerTests: XCTestCase {
         let profiler = SentryAppHangProfiler(interval: 0.25, maxDuration: 10, dependencies: fixture, queue: fixture.queue, persistence: persistence) { _, _ in }
         try SentryFileManager.createDirectory(atPath: store.recordPath)
         let start = fixture.date.date().addingTimeInterval(-1)
-        profiler.observe(episode(.ongoing, sampling: true, reporting: true))
+        let ongoing = episode(.ongoing, sampling: true, reporting: true)
+        profiler.observe(ongoing)
 
         // -- Act --
         files.removeFile(atPath: store.recordPath)
@@ -383,7 +387,7 @@ final class SentryAppHangProfilerTests: XCTestCase {
         let record = try PropertyListDecoder().decode(SentryAppHangRecord.self, from: files.readData(fromPath: store.recordPath))
         XCTAssertEqual(record.startedAt, start)
         XCTAssertEqual(record.duration, 2)
-        XCTAssertEqual(try storedSampleCount(files), 2)
+        XCTAssertEqual(try storedSampleCount(files, episodeID: ongoing.id), 2)
     }
 
     func testObserve_whenReportable_shouldPersistUnresolvedAndRecordRecoveryBeforeHandoff() throws {
@@ -398,13 +402,10 @@ final class SentryAppHangProfilerTests: XCTestCase {
         }
         let onHandoff = Invocations<SentryAppHangRecord.State>()
         let profiler = SentryAppHangProfiler(interval: 0.25, maxDuration: 10, dependencies: fixture, queue: fixture.queue, persistence: persistence) { _, _ in
-            do {
-                let data = try files.readData(fromPath: store.recordPath)
-                let record = try PropertyListDecoder().decode(SentryAppHangRecord.self, from: data)
-                onHandoff.record(record.state)
-            } catch {
-                XCTFail("Expected a persisted episode before handoff: \(error)")
+            guard let record = store.pendingReports().first else {
+                return XCTFail("Expected a persisted episode before handoff")
             }
+            onHandoff.record(record.state)
         }
         let id = UUID()
 
@@ -414,7 +415,7 @@ final class SentryAppHangProfilerTests: XCTestCase {
         profiler.observe(.init(id: id, duration: .seconds(1), isSamplingEligible: true, isReportingEligible: true, outcome: .ongoing))
         let unresolved = try PropertyListDecoder().decode(SentryAppHangRecord.self, from: files.readData(fromPath: store.recordPath))
         XCTAssertEqual(unresolved.state, .unresolved)
-        XCTAssertEqual(try storedSampleCount(files), 1)
+        XCTAssertEqual(try storedSampleCount(files, episodeID: id), 1)
         XCTAssertTrue(onHandoff.isEmpty)
 
         writer.dispatchAsyncExecutesBlock = false
@@ -426,10 +427,10 @@ final class SentryAppHangProfilerTests: XCTestCase {
         profiler.observe(.init(id: id, duration: .seconds(2), isSamplingEligible: true, isReportingEligible: true, outcome: .recovered))
         XCTAssertTrue(onHandoff.isEmpty)
         pendingCheckpoint()
-        XCTAssertEqual(try storedSampleCount(files), 2)
+        XCTAssertEqual(try storedSampleCount(files, episodeID: id), 2)
         XCTAssertTrue(onHandoff.isEmpty)
         writer.invokeLastDispatchAsync()
-        XCTAssertEqual(try storedSampleCount(files), 3)
+        XCTAssertEqual(try storedSampleCount(files, episodeID: id), 3)
         XCTAssertEqual(onHandoff.first, .recovered)
     }
 
@@ -456,8 +457,12 @@ final class SentryAppHangProfilerTests: XCTestCase {
         return try SentryFileManager(options: options, dateProvider: fixture.date, dispatchQueueWrapper: fixture.queue)
     }
 
-    private func storedSampleCount(_ files: SentryFileManager) throws -> Int {
-        let path = files.getSentryPathAsURL().appendingPathComponent("app-hang-v3.flamegraph").path
+    private func diagnosticPath(_ files: SentryFileManager, episodeID: UUID) -> String {
+        files.getSentryPathAsURL().appendingPathComponent("app-hang-v3-\(episodeID.uuidString)/flamegraph.json").path
+    }
+
+    private func storedSampleCount(_ files: SentryFileManager, episodeID: UUID) throws -> Int {
+        let path = diagnosticPath(files, episodeID: episodeID)
         let json = try JSONSerialization.jsonObject(with: files.readData(fromPath: path))
         let graph = try XCTUnwrap(json as? [String: Any])
         let nodes = try XCTUnwrap(graph["nodes"] as? [[String: Any]])
