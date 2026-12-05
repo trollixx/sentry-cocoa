@@ -8,6 +8,7 @@
 - Identify the actual main thread when capturing all thread stack traces, even when it is not first in the capture order (#10081)
 - Wake the SentryCrash cache worker during SDK shutdown to avoid a main-thread stall of up to one second (#10101)
 - Prevent SDK startup crashes when stored SentryCrash reports or app state contain malformed Unicode escapes (#10102)
+- Fix sessions never being sent as ended when `enableAppHangTracking` is `false` and a fatal app hang recorded while it was enabled is still stored. The SDK ended every later session as abnormal and kept it for that app hang event, which it never sent. The SDK now deletes the stored app hang event (#10147)
 
 ### Improvements
 
